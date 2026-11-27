@@ -36,6 +36,7 @@ from huggingface_hub.utils._http import (
     get_session,
     hf_raise_for_status,
     http_backoff,
+    http_stream_backoff,
     parse_ratelimit_headers,
     set_client_factory,
 )
@@ -209,6 +210,24 @@ class TestHttpBackoff:
         assert self.mock_request.call_count == 2
         assert sleep_times == [2.0]
         assert response.status_code == 200
+
+
+def test_http_stream_backoff_propagates_error_raised_while_reading_body() -> None:
+    """An error raised in the caller's `with` block must propagate as-is, without sending a new request."""
+    calls = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request)
+        return httpx2.Response(200, content=b"content")
+
+    client = httpx2.Client(transport=httpx2.MockTransport(handler))
+    with patch("huggingface_hub.utils._http.get_session", return_value=client), patch("time.sleep") as mock_sleep:
+        with pytest.raises(httpx2.ReadTimeout, match="timed out while reading body"):
+            with http_stream_backoff("GET", URL):
+                raise httpx2.ReadTimeout("timed out while reading body")
+
+    assert len(calls) == 1
+    mock_sleep.assert_not_called()
 
 
 class TestConfigureSession:

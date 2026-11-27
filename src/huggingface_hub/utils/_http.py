@@ -497,6 +497,10 @@ def _http_backoff_base(
     if "data" in kwargs and isinstance(kwargs["data"], (io.IOBase, SliceFileObj)):
         io_obj_initial_pos = kwargs["data"].tell()
 
+    # Set once a response is handed to the caller. Errors raised after that point come from the caller's code (e.g.
+    # a timeout while reading a streamed body) and must not trigger a new request.
+    response_yielded = False
+
     while True:
         nb_tries += 1
         ratelimit_reset = None
@@ -540,15 +544,19 @@ def _http_backoff_base(
             if stream:
                 with client.stream(method=method, url=url, **kwargs) as response:
                     if not _should_retry(response):
+                        response_yielded = True
                         yield response
                         return
             else:
                 response = client.request(method=method, url=url, **kwargs)
                 if not _should_retry(response):
+                    response_yielded = True
                     yield response
                     return
 
         except retry_on_exceptions as err:
+            if response_yielded:
+                raise
             logger.warning(f"'{err}' thrown while requesting {method} {url}")
 
             if isinstance(err, httpx2.ConnectError):
