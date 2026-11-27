@@ -44,8 +44,9 @@ from huggingface_hub import (
     ZeroShotClassificationOutputElement,
     hf_hub_download,
 )
-from huggingface_hub.errors import HfHubHTTPError, ValidationError
+from huggingface_hub.errors import BadRequestError, HfHubHTTPError, ValidationError
 from huggingface_hub.inference._common import (
+    _UNSUPPORTED_TEXT_GENERATION_KWARGS,
     MimeBytes,
     _as_url,
     _open_as_mime_bytes,
@@ -1127,6 +1128,36 @@ def test_pass_url_as_base_url():
         inputs="The huggingface_hub library is ", parameters={}, headers={}, model=client.model, api_key=None
     )
     assert request.url == "http://localhost:8082/v1/"
+
+
+def test_text_generation_unsupported_kwargs_are_scoped_to_the_model():
+    """Parameters rejected by a non-TGI model must not be dropped for other models/endpoints."""
+    sent_parameters = []
+
+    def fake_inner_post(self, request_parameters, *, stream=False):
+        parameters = request_parameters.json["parameters"]
+        sent_parameters.append((request_parameters.url, parameters))
+        if request_parameters.url == "http://non-tgi.local" and "stop" in parameters:
+            response = MagicMock(status_code=400)
+            raise BadRequestError(
+                "The following `model_kwargs` are not used by the model: ['stop', 'watermark']", response=response
+            )
+        return json.dumps([{"generated_text": "ok"}]).encode()
+
+    with patch.dict(_UNSUPPORTED_TEXT_GENERATION_KWARGS, clear=True):
+        with patch.object(InferenceClient, "_inner_post", fake_inner_post), pytest.warns(UserWarning):
+            non_tgi_client = InferenceClient(model="http://non-tgi.local", token="hf_test")
+            assert non_tgi_client.text_generation("Hello", stop=["\n"]) == "ok"
+        # One failed request, then one retry without the unsupported parameters
+        assert len(sent_parameters) == 2
+        assert "stop" not in sent_parameters[1][1]
+
+        sent_parameters.clear()
+        with patch.object(InferenceClient, "_inner_post", fake_inner_post):
+            tgi_client = InferenceClient(model="http://tgi.local", token="hf_test")
+            assert tgi_client.text_generation("Hello", stop=["\n"]) == "ok"
+        # The other endpoint still receives `stop`
+        assert sent_parameters == [("http://tgi.local", {"stop": ["\n"]})]
 
 
 @pytest.mark.parametrize("token", [True, False])
